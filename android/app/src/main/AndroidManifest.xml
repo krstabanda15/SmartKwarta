@@ -26,6 +26,13 @@
         <category android:name="android.intent.category.BROWSABLE"/>
         <data android:scheme="com.budgettracker.weeklyplanner"/>
         <data android:scheme="exp+budget-weekly-planner"/>
+        <data android:scheme="smartkwarta"/>
+      </intent-filter>
+      <intent-filter data-generated="true">
+        <action android:name="android.intent.action.VIEW"/>
+        <data android:scheme="smartkwarta" android:host="reset-password"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <category android:name="android.intent.category.DEFAULT"/>
       </intent-filter>
     </activity>
     <activity android:name="com.facebook.react.devsupport.DevSettingsActivity" android:exported="false"/>

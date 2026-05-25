@@ -6,9 +6,17 @@ create extension if not exists pgcrypto;
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text,
+  first_name text,
+  last_name text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.profiles
+add column if not exists first_name text;
+
+alter table public.profiles
+add column if not exists last_name text;
 
 create table if not exists public.weekly_budgets (
   id uuid primary key default gen_random_uuid(),
@@ -94,10 +102,17 @@ security definer
 set search_path = public
 as $$
 begin
-  insert into public.profiles (id, email)
-  values (new.id, new.email)
+  insert into public.profiles (id, email, first_name, last_name)
+  values (
+    new.id,
+    new.email,
+    nullif(trim(coalesce(new.raw_user_meta_data->>'first_name', '')), ''),
+    nullif(trim(coalesce(new.raw_user_meta_data->>'last_name', '')), '')
+  )
   on conflict (id) do update
   set email = excluded.email,
+      first_name = coalesce(excluded.first_name, public.profiles.first_name),
+      last_name = coalesce(excluded.last_name, public.profiles.last_name),
       updated_at = now();
 
   return new;
@@ -113,6 +128,7 @@ alter table public.profiles enable row level security;
 alter table public.weekly_budgets enable row level security;
 
 drop policy if exists "Users can read own profile" on public.profiles;
+drop policy if exists "Users can insert own profile" on public.profiles;
 drop policy if exists "Users can update own profile" on public.profiles;
 drop policy if exists "Users can read own weekly budgets" on public.weekly_budgets;
 drop policy if exists "Users can insert own weekly budgets" on public.weekly_budgets;
@@ -125,6 +141,12 @@ on public.profiles
 for select
 to authenticated
 using (auth.uid() = id);
+
+create policy "Users can insert own profile"
+on public.profiles
+for insert
+to authenticated
+with check (auth.uid() = id);
 
 create policy "Users can update own profile"
 on public.profiles

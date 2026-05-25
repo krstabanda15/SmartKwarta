@@ -50,7 +50,7 @@ if (getRNMinorVersion() >= 75) {
   }
 }
 
-rootProject.name = 'Budget Weekly Planner'
+rootProject.name = 'SmartKwarta'
 
 dependencyResolutionManagement {
   versionCatalogs {
