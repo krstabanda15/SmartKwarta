@@ -1,0 +1,9 @@
+Starting project at C:\BudgetTrackerApp
+env: load .env
+env: export EXPO_PUBLIC_SUPABASE_URL EXPO_PUBLIC_SUPABASE_ANON_KEY
+Starting Metro Bundler
+warning: Bundler cache is empty, rebuilding (this may take a minute)
+Waiting on http://localhost:8081
+Logs for your project will appear below.
+Web Bundled 4393ms C:\BudgetTrackerApp\node_modules\expo\AppEntry.js (273 modules)
+Web Bundled 16ms C:\BudgetTrackerApp\node_modules\expo\AppEntry.js (1 module)

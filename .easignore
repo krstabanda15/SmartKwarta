@@ -1,0 +1,15 @@
+# Ignore local build artifacts and temporary files that should not be uploaded to EAS Build
+node_modules/
+android/.gradle/
+android/app/build/
+android/build/
+android/**/build/
+.expo/
+dist/
+dist-web/
+web-build/
+*.apk
+*.aab
+*.keystore
+*.jks
+.gradle/
