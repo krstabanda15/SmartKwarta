@@ -9,6 +9,7 @@ import { ComponentProps, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Image,
   ImageBackground,
   KeyboardAvoidingView,
@@ -23,9 +24,49 @@ import {
   View,
   Animated
 } from "react-native";
+import { AnimatedProgressBar } from "./src/components/AnimatedProgressBar";
+import { hapticLight, hapticSuccess, hapticWarning } from "./src/haptics";
+import { disableBalanceGlance, enableBalanceGlance } from "./src/quickGlance";
+import {
+  authenticateBiometric,
+  canUseBiometric,
+  hasPin,
+  isBiometricEnabled,
+  removePin,
+  savePin,
+  setBiometricEnabled,
+  verifyPin
+} from "./src/security";
+import { loadSavingsStreak, SavingsStreak, updateSavingsStreak } from "./src/streak";
 import { isSupabaseConfigured, supabase } from "./src/supabase";
+import {
+  billDueStatus,
+  billScheduleLabel,
+  billTemplateKey,
+  billFrequency,
+  collectMonthBills,
+  days,
+  dedupeBills,
+  defaultBillFrequency,
+  defaultDueDayOfMonth,
+  formatMonthLabel,
+  isBillDueInWeek,
+  monthDays,
+  monthKeyFromDate,
+  monthlyReserveAmount,
+  notificationDatesForBill,
+  rollForwardBills,
+  rollForwardIncome,
+  shiftMonth,
+  buildWeekCalendar,
+  upcomingBillsWithinDays,
+  formatUpcomingDue
+} from "./src/billSchedule";
+import { applyBudgetTemplate, budgetTemplateList, BudgetTemplateId } from "./src/billTemplates";
+import { billAmountPaid, billAmountRemaining, billPaymentLabel, isBillFullyPaid, sumBillObligations } from "./src/billPayments";
+import { compareWeeks, weekSnapshot } from "./src/weekCompare";
 import { getDeviceUserId, getPendingSyncCount, loadMonthlyBudgets, loadWeeklyBudget, retryPendingSync, saveWeeklyBudget } from "./src/storage";
-import { BudgetItem, ItemKind, WeeklyBudget } from "./src/types";
+import { BillFrequency, BudgetItem, ItemKind, WeeklyBudget } from "./src/types";
 
 type Tab = "home" | "add" | "bills" | "month" | "insights" | "settings";
 type AuthMode = "login" | "register";
@@ -40,10 +81,9 @@ const money = new Intl.NumberFormat("en-PH", {
   maximumFractionDigits: 0
 });
 
-const billCategories = ["Rent", "Electric", "Water", "Internet", "Loan", "Other"];
-const expenseCategories = ["Food", "Fare", "Groceries", "Health", "School", "Other"];
+const billCategories = ["Rent", "Electric", "Water", "Internet", "Load", "Loan", "Other"];
+const expenseCategories = ["Food", "Fare", "Groceries", "Health", "School", "Load", "Other"];
 const incomeCategories = ["Salary", "Allowance", "Side job", "Gift", "Other"];
-const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const tabs: { key: Tab; label: string }[] = [
   { key: "home", label: "Home" },
   { key: "add", label: "Add" },
@@ -90,43 +130,9 @@ function formatWeekRange(weekStart: string) {
   return `${startLabel} - ${endLabel}`;
 }
 
-function dayDate(weekStart: string, shortDay?: string) {
-  const index = days.indexOf(shortDay ?? "");
-  if (index < 0) {
-    return null;
-  }
-  const date = new Date(`${weekStart}T00:00:00`);
-  date.setDate(date.getDate() + index);
-  date.setHours(0, 0, 0, 0);
-  return date;
-}
-
-function billDueStatus(item: BudgetItem, weekStart: string) {
-  if (item.paid || !item.dueDay) {
-    return null;
-  }
-  const dueDate = dayDate(weekStart, item.dueDay);
-  if (!dueDate) {
-    return null;
-  }
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const diffDays = Math.round((dueDate.getTime() - today.getTime()) / 86400000);
-  if (diffDays < 0) {
-    return { label: "Overdue", tone: "danger" as const };
-  }
-  if (diffDays === 0) {
-    return { label: "Due today", tone: "warning" as const };
-  }
-  if (diffDays === 1) {
-    return { label: "Due tomorrow", tone: "notice" as const };
-  }
-  return null;
-}
-
 function makeExportText(budget: WeeklyBudget) {
   const income = budget.income_entries.reduce((sum, item) => sum + item.amount, 0) || budget.income;
-  const bills = budget.bills.reduce((sum, item) => sum + item.amount, 0);
+  const bills = sumBillObligations(budget.bills);
   const expenses = budget.expenses.reduce((sum, item) => sum + item.amount, 0);
   const remaining = income - bills - expenses - budget.savings_goal;
   return [
@@ -138,9 +144,9 @@ function makeExportText(budget: WeeklyBudget) {
     `Remaining: ${money.format(remaining)}`,
     "",
     "CSV",
-    "type,title,category,day,amount,status,recurring",
-    ...budget.income_entries.map((item) => `income,${item.title},${item.category},,${item.amount},,${item.recurring ? "yes" : "no"}`),
-    ...budget.bills.map((item) => `bill,${item.title},${item.category},${item.dueDay ?? ""},${item.amount},${item.paid ? "paid" : "due"},${item.recurring ? "yes" : "no"}`),
+    "type,title,category,frequency,day,amount,status,recurring",
+    ...budget.income_entries.map((item) => `income,${item.title},${item.category},,,${item.amount},,${item.recurring ? "yes" : "no"}`),
+    ...budget.bills.map((item) => `bill,${item.title},${item.category},${billFrequency(item)},${item.dueDay ?? item.dueDayOfMonth ?? ""},${item.amount},${isBillFullyPaid(item) ? "paid" : billAmountPaid(item) > 0 ? "partial" : "due"},${item.recurring ? "yes" : "no"}`),
     ...budget.expenses.map((item) => `expense,${item.title},${item.category},${item.spentDay ?? ""},${item.amount},,${item.recurring ? "yes" : "no"}`)
   ].join("\n");
 }
@@ -152,9 +158,9 @@ function csvCell(value: string | number | boolean | null | undefined) {
 
 function makeExportCsv(budget: WeeklyBudget) {
   const rows = [
-    ["type", "title", "category", "day", "amount", "status", "recurring"],
-    ...budget.income_entries.map((item) => ["income", item.title, item.category, "", item.amount, "", item.recurring ? "yes" : "no"]),
-    ...budget.bills.map((item) => ["bill", item.title, item.category, item.dueDay ?? "", item.amount, item.paid ? "paid" : "due", item.recurring ? "yes" : "no"]),
+    ["type", "title", "category", "frequency", "day", "amount", "status", "recurring"],
+    ...budget.income_entries.map((item) => ["income", item.title, item.category, "", "", item.amount, "", item.recurring ? "yes" : "no"]),
+    ...budget.bills.map((item) => ["bill", item.title, item.category, billFrequency(item), item.dueDay ?? item.dueDayOfMonth ?? "", item.amount, item.paid ? "paid" : "due", item.recurring ? "yes" : "no"]),
     ...budget.expenses.map((item) => ["expense", item.title, item.category, item.spentDay ?? "", item.amount, "", item.recurring ? "yes" : "no"])
   ];
   return rows.map((row) => row.map(csvCell).join(",")).join("\n");
@@ -165,23 +171,13 @@ function budgetTotals(source: WeeklyBudget[]) {
     (acc, item) => {
       const income = item.income_entries.reduce((sum, entry) => sum + entry.amount, 0) || item.income;
       acc.income += income;
-      acc.bills += item.bills.reduce((sum, entry) => sum + entry.amount, 0);
+      acc.bills += sumBillObligations(item.bills);
       acc.expenses += item.expenses.reduce((sum, entry) => sum + entry.amount, 0);
       acc.savings += item.savings_goal;
       return acc;
     },
     { income: 0, bills: 0, expenses: 0, savings: 0, remaining: 0 }
   );
-}
-
-function notificationDate(weekStart: string, dueDay?: string, dayOffset = 0) {
-  const date = dayDate(weekStart, dueDay);
-  if (!date) {
-    return null;
-  }
-  date.setDate(date.getDate() + dayOffset);
-  date.setHours(9, 0, 0, 0);
-  return date > new Date() ? date : null;
 }
 
 function toAmount(value: string) {
@@ -257,7 +253,10 @@ export default function App() {
   const [entryAmount, setEntryAmount] = useState("");
   const [entryCategory, setEntryCategory] = useState(expenseCategories[0]);
   const [entryDay, setEntryDay] = useState(days[Math.max(0, new Date().getDay() - 1)]);
+  const [entryBillFrequency, setEntryBillFrequency] = useState<BillFrequency>("weekly");
+  const [entryDueDayOfMonth, setEntryDueDayOfMonth] = useState("5");
   const [entryRecurring, setEntryRecurring] = useState(false);
+  const [viewMonth, setViewMonth] = useState(monthKeyFromDate(startOfWeek()));
   const [deleted, setDeleted] = useState<DeletedItem | null>(null);
   const [search, setSearch] = useState("");
   const [filterCategory, setFilterCategory] = useState("All");
@@ -266,15 +265,27 @@ export default function App() {
   const [resetPasswordOpen, setResetPasswordOpen] = useState(false);
   const [resetPasswordValue, setResetPasswordValue] = useState("");
   const [monthlyBudgets, setMonthlyBudgets] = useState<WeeklyBudget[]>([]);
+  const [weekMonthBudgets, setWeekMonthBudgets] = useState<WeeklyBudget[]>([]);
   const [monthlyLoading, setMonthlyLoading] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState<ConfirmDelete>(null);
   const [remindersBusy, setRemindersBusy] = useState(false);
+  const [lastWeekBudget, setLastWeekBudget] = useState<WeeklyBudget | null>(null);
+  const [partialPayBill, setPartialPayBill] = useState<BudgetItem | null>(null);
+  const [partialPayAmount, setPartialPayAmount] = useState("");
+  const [pinEnabled, setPinEnabled] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [savingsStreak, setSavingsStreak] = useState<SavingsStreak>({ count: 0, lastWeek: "" });
+  const [celebration, setCelebration] = useState<{ title: string; subtitle: string } | null>(null);
+  const [glanceEnabled, setGlanceEnabled] = useState(false);
+  const [glanceBusy, setGlanceBusy] = useState(false);
+  const celebrationAnim = useRef(new Animated.Value(0)).current;
 
   const userId = session?.user.id ?? null;
   const deviceUserIdRef = useRef("");
   const userIdRef = useRef<string | null>(null);
   const weekStartRef = useRef(weekStart);
+  const viewMonthRef = useRef(viewMonth);
   const lastAuthActionRef = useRef<AuthMode | null>(null);
   const screenAnim = useRef(new Animated.Value(1)).current;
 
@@ -282,13 +293,77 @@ export default function App() {
     setPendingSyncCount(await getPendingSyncCount());
   }, []);
 
-  const refreshMonthlyBudgets = useCallback(async (targetWeek = weekStartRef.current, ownerDeviceId = deviceUserIdRef.current, ownerUserId = userIdRef.current) => {
+  const showCelebration = useCallback(
+    (title: string, subtitle: string) => {
+      setCelebration({ title, subtitle });
+      celebrationAnim.setValue(0);
+      Animated.spring(celebrationAnim, {
+        toValue: 1,
+        friction: 6,
+        useNativeDriver: true
+      }).start();
+      void hapticSuccess();
+      setTimeout(() => {
+        Animated.timing(celebrationAnim, {
+          toValue: 0,
+          duration: 220,
+          useNativeDriver: true
+        }).start(() => setCelebration(null));
+      }, 2400);
+    },
+    [celebrationAnim]
+  );
+
+  const snapshotRemaining = useCallback((source: WeeklyBudget) => {
+    const income = source.income_entries.reduce((sum, item) => sum + item.amount, 0) || source.income;
+    const bills = sumBillObligations(source.bills);
+    const expenses = source.expenses.reduce((sum, item) => sum + item.amount, 0);
+    return income - bills - expenses - source.savings_goal;
+  }, []);
+
+  const evaluateMilestones = useCallback(
+    async (source: WeeklyBudget) => {
+      const remaining = snapshotRemaining(source);
+      const streakResult = await updateSavingsStreak(source.week_start, source, remaining);
+      setSavingsStreak(streakResult.streak);
+      if (streakResult.increased && streakResult.streak.count >= 2) {
+        showCelebration("Savings streak", `${streakResult.streak.count} weeks on track. Keep it up.`);
+      }
+      if (glanceEnabled && source.week_start === startOfWeek()) {
+        await enableBalanceGlance(remaining, formatWeekRange(source.week_start)).catch(() => null);
+      }
+    },
+    [glanceEnabled, showCelebration, snapshotRemaining]
+  );
+
+  useEffect(() => {
+    hasPin()
+      .then((enabled) => {
+        setPinEnabled(enabled);
+        setLocked(enabled);
+      })
+      .catch(() => null);
+    loadSavingsStreak()
+      .then(setSavingsStreak)
+      .catch(() => null);
+  }, []);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "background" && pinEnabled) {
+        setLocked(true);
+      }
+    });
+    return () => subscription.remove();
+  }, [pinEnabled]);
+
+  const refreshMonthlyBudgets = useCallback(async (monthKey = viewMonthRef.current, ownerDeviceId = deviceUserIdRef.current, ownerUserId = userIdRef.current) => {
     if (!ownerDeviceId) {
       return;
     }
     setMonthlyLoading(true);
     try {
-      const budgets = await loadMonthlyBudgets(targetWeek, ownerDeviceId, ownerUserId);
+      const budgets = await loadMonthlyBudgets(`${monthKey}-01`, ownerDeviceId, ownerUserId);
       setMonthlyBudgets(budgets);
     } catch (err) {
       console.error("Monthly budgets failed", err);
@@ -297,6 +372,13 @@ export default function App() {
       setMonthlyLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    viewMonthRef.current = viewMonth;
+    if (deviceUserIdRef.current) {
+      refreshMonthlyBudgets(viewMonth).catch(() => null);
+    }
+  }, [viewMonth, refreshMonthlyBudgets]);
 
   const loadProfile = useCallback(async (nextSession: Session | null, mode: "hi" | "welcome" = "welcome") => {
     if (!nextSession) {
@@ -348,19 +430,15 @@ export default function App() {
       });
       setSyncMessage(ownerUserId ? "Synced account budget" : "Saved on this phone");
       setLoading(false);
-      refreshMonthlyBudgets(targetWeek, ownerDeviceId, ownerUserId).catch(() => null);
+      const monthBudgets = await loadMonthlyBudgets(monthKeyFromDate(targetWeek), ownerDeviceId, ownerUserId);
+      setWeekMonthBudgets(monthBudgets);
+      refreshMonthlyBudgets(monthKeyFromDate(targetWeek), ownerDeviceId, ownerUserId).catch(() => null);
       return;
     }
 
     const previous = await loadWeeklyBudget(addWeeks(targetWeek, -1), ownerDeviceId, ownerUserId);
-    const recurringBills =
-      previous?.bills
-        .filter((item) => item.recurring)
-        .map((item) => ({
-          ...item,
-          id: `${Date.now()}-${item.id}`,
-          paid: false
-        })) ?? [];
+    const recurringBills = previous ? rollForwardBills(previous.bills, targetWeek) : [];
+    const recurringIncome = previous ? rollForwardIncome(previous.income_entries) : [];
     const recurringExpenses =
       previous?.expenses
         .filter((item) => item.recurring)
@@ -374,11 +452,15 @@ export default function App() {
       category_limits: previous?.category_limits ?? {},
       savings_goal: previous?.savings_goal ?? 0,
       onboarded: previous?.onboarded ?? false,
+      income_entries: recurringIncome,
+      income: recurringIncome.reduce((sum, item) => sum + item.amount, 0),
       bills: recurringBills,
       expenses: recurringExpenses
     });
+    const monthBudgets = await loadMonthlyBudgets(monthKeyFromDate(targetWeek), ownerDeviceId, ownerUserId);
+    setWeekMonthBudgets(monthBudgets);
     setLoading(false);
-    refreshMonthlyBudgets(targetWeek, ownerDeviceId, ownerUserId).catch(() => null);
+    refreshMonthlyBudgets(monthKeyFromDate(targetWeek), ownerDeviceId, ownerUserId).catch(() => null);
   }, [refreshMonthlyBudgets]);
 
   useEffect(() => {
@@ -397,7 +479,10 @@ export default function App() {
       setSession(currentSession);
       await loadProfile(currentSession, "welcome");
       await openWeek(startOfWeek(), id, currentSession?.user.id ?? null);
-      await refreshMonthlyBudgets(startOfWeek(), id, currentSession?.user.id ?? null);
+      const initialMonth = monthKeyFromDate(startOfWeek());
+      const initialMonthBudgets = await loadMonthlyBudgets(`${initialMonth}-01`, id, currentSession?.user.id ?? null);
+      setWeekMonthBudgets(initialMonthBudgets);
+      await refreshMonthlyBudgets(initialMonth, id, currentSession?.user.id ?? null);
       await refreshPendingSync();
     }
 
@@ -426,7 +511,7 @@ export default function App() {
         openWeek(weekStartRef.current, deviceUserIdRef.current, nextSession?.user.id ?? null).catch(() =>
           setSyncMessage("Could not refresh account")
         );
-        refreshMonthlyBudgets(weekStartRef.current, deviceUserIdRef.current, nextSession?.user.id ?? null).catch(() => null);
+        refreshMonthlyBudgets(viewMonthRef.current, deviceUserIdRef.current, nextSession?.user.id ?? null).catch(() => null);
         refreshPendingSync().catch(() => null);
       }
     });
@@ -474,10 +559,13 @@ export default function App() {
     const entryIncome = budget?.income_entries.reduce((sum, item) => sum + item.amount, 0) ?? 0;
     const legacyIncome = budget?.income ?? 0;
     const income = entryIncome || legacyIncome;
-    const bills = budget?.bills.reduce((sum, item) => sum + item.amount, 0) ?? 0;
+    const bills = budget ? sumBillObligations(budget.bills) : 0;
     const expenses = budget?.expenses.reduce((sum, item) => sum + item.amount, 0) ?? 0;
     const savings = budget?.savings_goal ?? 0;
-    const remaining = income - bills - expenses - savings;
+    const monthBills = collectMonthBills(weekMonthBudgets, monthKeyFromDate(weekStart));
+    const reserveSource = dedupeBills([...monthBills, ...(budget?.bills ?? [])]);
+    const monthlyReserve = monthlyReserveAmount(reserveSource, weekStart);
+    const remaining = income - bills - expenses - savings - monthlyReserve;
     const todayIndex = Math.max(0, new Date().getDay() - 1);
     const daysLeft = weekStart === startOfWeek() ? Math.max(1, 7 - todayIndex) : 7;
 
@@ -486,11 +574,39 @@ export default function App() {
       bills,
       expenses,
       savings,
+      monthlyReserve,
       remaining,
       dailyAllowance: remaining > 0 ? remaining / daysLeft : 0,
-      usedPercent: income > 0 ? Math.min(100, ((bills + expenses + savings) / income) * 100) : 0
+      usedPercent: income > 0 ? Math.min(100, ((bills + expenses + savings + monthlyReserve) / income) * 100) : 0
     };
-  }, [budget, weekStart]);
+  }, [budget, weekStart, weekMonthBudgets]);
+
+  useEffect(() => {
+    if (!deviceUserIdRef.current || !weekStart) {
+      return;
+    }
+    loadWeeklyBudget(addWeeks(weekStart, -1), deviceUserIdRef.current, userIdRef.current)
+      .then(setLastWeekBudget)
+      .catch(() => setLastWeekBudget(null));
+  }, [weekStart, userId]);
+
+  const weekComparison = useMemo(() => {
+    if (!budget || !lastWeekBudget) {
+      return null;
+    }
+    return compareWeeks(weekSnapshot(budget), weekSnapshot(lastWeekBudget));
+  }, [budget, lastWeekBudget]);
+
+  const showWeeklyReview = useMemo(() => {
+    if (weekStart !== startOfWeek()) {
+      return false;
+    }
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const weekEnd = new Date(`${weekStart}T00:00:00`);
+    weekEnd.setDate(weekEnd.getDate() + 6);
+    return Math.round((weekEnd.getTime() - today.getTime()) / 86400000) <= 1;
+  }, [weekStart]);
 
   const monthlyTotals = useMemo(() => {
     const base = budgetTotals(monthlyBudgets.length > 0 ? monthlyBudgets : budget ? [budget] : []);
@@ -536,7 +652,7 @@ export default function App() {
     }
 
     const messages: string[] = [];
-    const unpaidBills = budget.bills.filter((item) => !item.paid).length;
+    const unpaidBills = budget.bills.filter((item) => !isBillFullyPaid(item)).length;
     const overLimit = categoryUsage.find((item) => item.over);
     const topCategory = [...categoryUsage].sort((a, b) => b.spent - a.spent)[0];
 
@@ -548,6 +664,9 @@ export default function App() {
       messages.push(`Your daily limit is low: ${money.format(totals.dailyAllowance)} for each remaining day.`);
     } else {
       messages.push(`You are on track. Try to stay near ${money.format(totals.dailyAllowance)} per day.`);
+    }
+    if (totals.monthlyReserve > 0) {
+      messages.push(`${money.format(totals.monthlyReserve)} is reserved this week for monthly bills due later.`);
     }
 
     if (unpaidBills > 0) {
@@ -568,10 +687,53 @@ export default function App() {
     return [...(budget?.bills ?? [])].sort((a, b) => (dayOrder.get(a.dueDay ?? "") ?? 9) - (dayOrder.get(b.dueDay ?? "") ?? 9));
   }, [budget]);
 
-  const monthlyBills = useMemo(() => {
-    const source = monthlyBudgets.length > 0 ? monthlyBudgets.flatMap((item) => item.bills) : sortedBills;
-    return [...source].sort((a, b) => (a.dueDay ?? "").localeCompare(b.dueDay ?? ""));
-  }, [monthlyBudgets, sortedBills]);
+  const monthBillsForView = useMemo(() => {
+    const fromWeeks = collectMonthBills(monthlyBudgets, viewMonth);
+    if (fromWeeks.length > 0) {
+      return fromWeeks;
+    }
+    if (monthKeyFromDate(weekStart) === viewMonth) {
+      return dedupeBills(sortedBills);
+    }
+    return [];
+  }, [monthlyBudgets, sortedBills, viewMonth, weekStart]);
+
+  const monthBillsForWeek = useMemo(() => {
+    const weekMonth = monthKeyFromDate(weekStart);
+    const fromWeeks = collectMonthBills(weekMonthBudgets, weekMonth);
+    if (fromWeeks.length > 0) {
+      return fromWeeks;
+    }
+    return dedupeBills(sortedBills);
+  }, [weekMonthBudgets, sortedBills, weekStart]);
+
+  const billsDueThisWeek = useMemo(
+    () =>
+      sortedBills.filter((item) => {
+        if (billFrequency(item) === "weekly") {
+          return true;
+        }
+        return isBillDueInWeek(weekStart, item);
+      }),
+    [sortedBills, weekStart]
+  );
+
+  const planningBills = useMemo(() => dedupeBills([...sortedBills, ...monthBillsForWeek]), [sortedBills, monthBillsForWeek]);
+
+  const weekCalendar = useMemo(() => buildWeekCalendar(weekStart, planningBills), [planningBills, weekStart]);
+
+  const upcomingBills = useMemo(() => {
+    const dueThisWeekKeys = new Set(billsDueThisWeek.filter((item) => !isBillFullyPaid(item)).map((item) => billTemplateKey(item)));
+    return upcomingBillsWithinDays(planningBills, 7).filter((entry) => !dueThisWeekKeys.has(billTemplateKey(entry.bill)));
+  }, [planningBills, billsDueThisWeek]);
+
+  const billsDueThisMonth = useMemo(
+    () =>
+      monthBillsForWeek
+        .filter((item) => billFrequency(item) === "monthly")
+        .sort((a, b) => (a.dueDayOfMonth ?? 0) - (b.dueDayOfMonth ?? 0)),
+    [monthBillsForWeek]
+  );
 
   const filteredExpenses = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -589,7 +751,11 @@ export default function App() {
       const result = await saveWeeklyBudget(nextBudget);
       setSyncMessage(result.message);
       await refreshPendingSync();
-      await refreshMonthlyBudgets(nextBudget.week_start);
+      const monthKey = monthKeyFromDate(nextBudget.week_start);
+      const monthBudgets = await loadMonthlyBudgets(`${monthKey}-01`, nextBudget.device_user_id, nextBudget.user_id);
+      setWeekMonthBudgets(monthBudgets);
+      await refreshMonthlyBudgets(monthKey);
+      await evaluateMilestones(nextBudget);
     } catch (err) {
       console.error("Persist failed", err);
       setSyncMessage("Save failed");
@@ -610,11 +776,15 @@ export default function App() {
   function openEntryModal(kind: ItemKind, item?: BudgetItem) {
     setModalKind(kind);
     setEditing(item ?? null);
+    const category = item?.category ?? categoryOptions(kind)[0];
     setEntryTitle(item?.title ?? "");
     setEntryAmount(item ? String(item.amount) : "");
-    setEntryCategory(item?.category ?? categoryOptions(kind)[0]);
+    setEntryCategory(category);
     setEntryDay(item?.dueDay ?? item?.spentDay ?? days[Math.max(0, new Date().getDay() - 1)]);
-    setEntryRecurring(Boolean(item?.recurring));
+    const frequency = kind === "bill" ? (item ? billFrequency(item) : defaultBillFrequency(category)) : "weekly";
+    setEntryBillFrequency(frequency);
+    setEntryDueDayOfMonth(String(item?.dueDayOfMonth ?? defaultDueDayOfMonth(category)));
+    setEntryRecurring(item?.recurring ?? (kind === "bill" ? true : kind === "income"));
     setModalOpen(true);
   }
 
@@ -631,20 +801,29 @@ export default function App() {
       return;
     }
 
+    const isWeeklyBill = modalKind === "bill" && entryBillFrequency === "weekly";
+    const isMonthlyBill = modalKind === "bill" && entryBillFrequency === "monthly";
     const item: BudgetItem = {
       id: editing?.id ?? `${Date.now()}`,
       title: cleanTitle,
       amount: cleanAmount,
       category: entryCategory,
-      dueDay: modalKind === "bill" ? entryDay : undefined,
+      billFrequency: modalKind === "bill" ? entryBillFrequency : undefined,
+      dueDay: isWeeklyBill ? entryDay : undefined,
+      dueDayOfMonth: isMonthlyBill ? Math.min(31, Math.max(1, Number(entryDueDayOfMonth) || 1)) : undefined,
       spentDay: modalKind === "expense" ? entryDay : undefined,
       paid: modalKind === "bill" ? editing?.paid ?? false : undefined,
-      recurring: modalKind !== "income" ? entryRecurring : undefined
+      paidAmount: modalKind === "bill" ? editing?.paidAmount : undefined,
+      recurring: entryRecurring
     };
 
     const key = modalKind === "bill" ? "bills" : modalKind === "income" ? "income_entries" : "expenses";
     const list = budget[key];
-    const nextList = editing ? list.map((entry) => (entry.id === editing.id ? item : entry)) : [item, ...list];
+    const nextList = editing
+      ? list.some((entry) => entry.id === editing.id)
+        ? list.map((entry) => (entry.id === editing.id ? item : entry))
+        : [item, ...list]
+      : [item, ...list];
     const nextBudget = {
       ...budget,
       user_id: userId,
@@ -707,15 +886,117 @@ export default function App() {
     }).catch(() => setSyncMessage("Saved locally. Sync failed."));
   }
 
-  function togglePaid(id: string) {
+  function patchBill(id: string, patch: (item: BudgetItem) => BudgetItem) {
     if (!budget) {
       return;
     }
+    void hapticLight();
+    const existing = budget.bills.find((item) => item.id === id);
+    if (existing) {
+      const nextBills = budget.bills.map((item) => (item.id === id ? patch(item) : item));
+      persist({
+        ...budget,
+        user_id: userId,
+        bills: nextBills
+      })
+        .then(() => {
+          if (nextBills.length > 0 && nextBills.every((item) => isBillFullyPaid(item))) {
+            showCelebration("All bills covered", "Every bill this week is paid or cleared.");
+          }
+        })
+        .catch(() => setSyncMessage("Saved locally. Sync failed."));
+      return;
+    }
+    const template = monthBillsForWeek.find((item) => item.id === id);
+    if (!template) {
+      return;
+    }
+    const nextBills = [patch(template), ...budget.bills];
     persist({
       ...budget,
       user_id: userId,
-      bills: budget.bills.map((item) => (item.id === id ? { ...item, paid: !item.paid } : item))
-    }).catch(() => setSyncMessage("Saved locally. Sync failed."));
+      bills: nextBills
+    })
+      .then(() => {
+        if (nextBills.every((item) => isBillFullyPaid(item))) {
+          showCelebration("All bills covered", "Every bill this week is paid or cleared.");
+        }
+      })
+      .catch(() => setSyncMessage("Saved locally. Sync failed."));
+  }
+
+  function togglePaid(id: string) {
+    patchBill(id, (item) => {
+      if (isBillFullyPaid(item)) {
+        void hapticWarning();
+        return { ...item, paid: false, paidAmount: 0 };
+      }
+      void hapticSuccess();
+      return { ...item, paid: true, paidAmount: item.amount };
+    });
+  }
+
+  function openPartialPay(item: BudgetItem) {
+    setPartialPayBill(item);
+    setPartialPayAmount(String(billAmountRemaining(item)));
+  }
+
+  function savePartialPayment() {
+    if (!partialPayBill) {
+      return;
+    }
+    const payment = toAmount(partialPayAmount);
+    if (payment <= 0) {
+      Alert.alert("Invalid amount", "Enter how much you paid toward this bill.");
+      return;
+    }
+    const id = partialPayBill.id;
+    patchBill(id, (item) => {
+      const nextPaid = Math.min(item.amount, billAmountPaid(item) + payment);
+      return { ...item, paidAmount: nextPaid, paid: nextPaid >= item.amount };
+    });
+    void hapticSuccess();
+    setPartialPayBill(null);
+    setPartialPayAmount("");
+  }
+
+  async function toggleBalanceGlance() {
+    if (!budget) {
+      return;
+    }
+    setGlanceBusy(true);
+    try {
+      if (glanceEnabled) {
+        await disableBalanceGlance();
+        setGlanceEnabled(false);
+        Alert.alert("Balance glance off", "The persistent balance notification was removed.");
+        return;
+      }
+      const remaining = snapshotRemaining(budget);
+      const result = await enableBalanceGlance(remaining, formatWeekRange(budget.week_start));
+      if (result.enabled) {
+        setGlanceEnabled(true);
+      }
+      Alert.alert(result.enabled ? "Balance glance on" : "Could not enable", result.message);
+    } catch (err) {
+      console.error("Balance glance failed", err);
+      Alert.alert("Balance glance failed", "Could not update the notification.");
+    } finally {
+      setGlanceBusy(false);
+    }
+  }
+
+  function applyTemplate(templateId: BudgetTemplateId) {
+    if (!budget) {
+      return;
+    }
+    const spec = budgetTemplateList.find((item) => item.id === templateId);
+    const next = applyBudgetTemplate(budget, templateId);
+    persist(next)
+      .then(() => {
+        Alert.alert("Starter added", `${spec?.label ?? "Template"} bills and limits were added to this week. Adjust amounts to match your real life.`);
+      })
+      .catch(() => setSyncMessage("Saved locally. Sync failed."));
   }
 
   function updateCategoryLimit(name: string, value: string) {
@@ -1002,12 +1283,11 @@ export default function App() {
       }
       await Notifications.cancelAllScheduledNotificationsAsync();
       let scheduled = 0;
-      for (const bill of budget.bills.filter((item) => !item.paid)) {
-        const tomorrow = notificationDate(budget.week_start, bill.dueDay, -1);
-        const due = notificationDate(budget.week_start, bill.dueDay);
+      for (const bill of budget.bills.filter((item) => !isBillFullyPaid(item))) {
+        const { tomorrow, due } = notificationDatesForBill(budget.week_start, bill);
         if (tomorrow) {
           await Notifications.scheduleNotificationAsync({
-            content: { title: "Bill due tomorrow", body: `${bill.title} is due ${bill.dueDay}. Amount: ${money.format(bill.amount)}.` },
+            content: { title: "Bill due tomorrow", body: `${bill.title} (${billScheduleLabel(bill)}). Amount: ${money.format(bill.amount)}.` },
             trigger: tomorrow
           });
           scheduled += 1;
@@ -1040,6 +1320,10 @@ export default function App() {
         </SafeAreaView>
       </ImageBackground>
     );
+  }
+
+  if (pinEnabled && locked) {
+    return <LockScreen onUnlock={() => setLocked(false)} />;
   }
 
   if (isSupabaseConfigured && !session) {
@@ -1104,10 +1388,20 @@ export default function App() {
               onOpenDrawer={() => setDrawerOpen(true)}
             />
 
+            {weekStart !== startOfWeek() ? (
+              <View style={styles.weekBanner}>
+                <Text style={styles.weekBannerText}>Viewing {formatWeekRange(weekStart)}. Expenses and bills save to this week.</Text>
+                <Pressable onPress={() => openWeek(startOfWeek())} accessibilityRole="button" accessibilityLabel="Go to current week">
+                  <Text style={styles.linkText}>Go to this week</Text>
+                </Pressable>
+              </View>
+            ) : null}
+
             {!budget.onboarded ? (
               <Onboarding
                 onAddIncome={() => openEntryModal("income")}
                 onAddBill={() => openEntryModal("bill")}
+                onApplyTemplate={applyTemplate}
                 onFinish={() => updateBudget({ onboarded: true })}
               />
             ) : null}
@@ -1132,11 +1426,19 @@ export default function App() {
                 <HomeScreen
                   totals={totals}
                   insights={insights}
-                  bills={sortedBills}
+                  bills={billsDueThisWeek}
+                  upcomingBills={upcomingBills}
+                  weekCalendar={weekCalendar}
+                  weekComparison={weekComparison}
+                  showWeeklyReview={showWeeklyReview}
+                  paidBillCount={budget.bills.filter((item) => isBillFullyPaid(item)).length}
+                  billCount={budget.bills.length}
+                  savingsStreak={savingsStreak.count}
                   topCategory={[...categoryUsage].sort((a, b) => b.spent - a.spent)[0]}
                   categoryUsage={categoryUsage}
                   onQuickAdd={openEntryModal}
                   onTogglePaid={togglePaid}
+                  onPartialPay={openPartialPay}
                   weekStart={budget.week_start}
                 />
               ) : null}
@@ -1156,11 +1458,33 @@ export default function App() {
               ) : null}
 
               {activeTab === "bills" ? (
-                <BillsScreen bills={sortedBills} weekStart={budget.week_start} onAdd={() => openEntryModal("bill")} onEdit={openEntryModal} onRemove={removeItem} onTogglePaid={togglePaid} />
+                <BillsScreen
+                  weekBills={billsDueThisWeek}
+                  monthBills={billsDueThisMonth}
+                  weekCalendar={weekCalendar}
+                  weekStart={budget.week_start}
+                  onAdd={() => openEntryModal("bill")}
+                  onEdit={openEntryModal}
+                  onRemove={removeItem}
+                  onTogglePaid={togglePaid}
+                  onPartialPay={openPartialPay}
+                  onApplyTemplate={applyTemplate}
+                />
               ) : null}
 
               {activeTab === "month" ? (
-                <MonthScreen weeklyTotals={totals} monthlyTotals={monthlyTotals} bills={monthlyBills} categoryUsage={monthlyCategoryUsage} weeksCount={monthlyBudgets.length} loading={monthlyLoading} onQuickAdd={openEntryModal} />
+                <MonthScreen
+                  viewMonth={viewMonth}
+                  weeklyTotals={totals}
+                  monthlyTotals={monthlyTotals}
+                  bills={monthBillsForView}
+                  categoryUsage={monthlyCategoryUsage}
+                  weeksCount={monthlyBudgets.length}
+                  loading={monthlyLoading}
+                  onQuickAdd={openEntryModal}
+                  onPrevMonth={() => setViewMonth((current) => shiftMonth(current, -1))}
+                  onNextMonth={() => setViewMonth((current) => shiftMonth(current, 1))}
+                />
               ) : null}
 
               {activeTab === "insights" ? (
@@ -1168,6 +1492,8 @@ export default function App() {
                   categoryUsage={categoryUsage}
                   dailyTotals={dailyTotals}
                   totals={totals}
+                  weekComparison={weekComparison}
+                  savingsStreak={savingsStreak.count}
                   onLimitChange={updateCategoryLimit}
                 />
               ) : null}
@@ -1184,6 +1510,11 @@ export default function App() {
                   onExport={exportBudget}
                   onSyncPending={syncPendingChanges}
                   onEnableReminders={enableBillReminders}
+                  onApplyTemplate={applyTemplate}
+                  onPinEnabledChange={setPinEnabled}
+                  onToggleBalanceGlance={toggleBalanceGlance}
+                  glanceEnabled={glanceEnabled}
+                  glanceBusy={glanceBusy}
                   profileSaving={profileSaving}
                   passwordSaving={passwordSaving}
                   pendingSyncCount={pendingSyncCount}
@@ -1218,15 +1549,30 @@ export default function App() {
           amount={entryAmount}
           category={entryCategory}
           day={entryDay}
+          billFrequency={entryBillFrequency}
+          dueDayOfMonth={entryDueDayOfMonth}
           recurring={entryRecurring}
           onTitle={setEntryTitle}
           onAmount={setEntryAmount}
-          onCategory={setEntryCategory}
+          onCategory={(value) => {
+            setEntryCategory(value);
+            if (modalKind === "bill") {
+              setEntryBillFrequency(defaultBillFrequency(value));
+              setEntryDueDayOfMonth(String(defaultDueDayOfMonth(value)));
+            }
+          }}
           onDay={setEntryDay}
+          onBillFrequency={setEntryBillFrequency}
+          onDueDayOfMonth={setEntryDueDayOfMonth}
           onRecurring={setEntryRecurring}
           onKind={(kind) => {
             setModalKind(kind);
-            setEntryCategory(categoryOptions(kind)[0]);
+            const nextCategory = categoryOptions(kind)[0];
+            setEntryCategory(nextCategory);
+            if (kind === "bill") {
+              setEntryBillFrequency(defaultBillFrequency(nextCategory));
+              setEntryDueDayOfMonth(String(defaultDueDayOfMonth(nextCategory)));
+            }
           }}
           onClose={() => setModalOpen(false)}
           onSave={saveEntry}
@@ -1240,6 +1586,17 @@ export default function App() {
             performRemove(target.kind, target.item);
           }}
         />
+        <PartialPayModal
+          bill={partialPayBill}
+          amount={partialPayAmount}
+          onAmount={setPartialPayAmount}
+          onClose={() => {
+            setPartialPayBill(null);
+            setPartialPayAmount("");
+          }}
+          onSave={savePartialPayment}
+        />
+        <CelebrationOverlay celebration={celebration} anim={celebrationAnim} />
       </SafeAreaView>
     </ImageBackground>
   );
@@ -1538,7 +1895,17 @@ function Header({
   );
 }
 
-function Onboarding({ onAddIncome, onAddBill, onFinish }: { onAddIncome: () => void; onAddBill: () => void; onFinish: () => void }) {
+function Onboarding({
+  onAddIncome,
+  onAddBill,
+  onApplyTemplate,
+  onFinish
+}: {
+  onAddIncome: () => void;
+  onAddBill: () => void;
+  onApplyTemplate: (templateId: BudgetTemplateId) => void;
+  onFinish: () => void;
+}) {
   const [expanded, setExpanded] = useState(true);
   return (
     <View style={[styles.sectionAccent, styles.onboardCard]} accessible accessibilityLabel="Onboarding setup">
@@ -1550,7 +1917,8 @@ function Onboarding({ onAddIncome, onAddBill, onFinish }: { onAddIncome: () => v
       </View>
       {expanded ? (
         <>
-          <Text style={styles.emptyText}>Follow the setup path once, then your weekly budget is ready.</Text>
+          <Text style={styles.emptyText}>Follow the setup path once, or start from a template for your situation.</Text>
+          <TemplatePicker onApply={onApplyTemplate} />
           <View style={styles.onboardSteps}>
             <SetupStep index="1" text="Income" detail="Add salary, allowance, or any money coming in." />
             <SetupStep index="2" text="Bills" detail="Add fixed bills and mark items that repeat." />
@@ -1564,6 +1932,54 @@ function Onboarding({ onAddIncome, onAddBill, onFinish }: { onAddIncome: () => v
           </View>
         </>
       ) : null}
+    </View>
+  );
+}
+
+function TemplatePicker({ onApply, compact }: { onApply: (templateId: BudgetTemplateId) => void; compact?: boolean }) {
+  return (
+    <View style={[styles.templateCard, compact && styles.templateCardCompact]}>
+      <Text style={styles.sectionTitle}>{compact ? "Starter templates" : "Pick a starter"}</Text>
+      {!compact ? <Text style={styles.emptyText}>Adds sample income, bills, and limits. You can edit amounts after.</Text> : null}
+      <View style={styles.templateGrid}>
+        {budgetTemplateList.map((template) => (
+          <Pressable
+            key={template.id}
+            style={styles.templateButton}
+            onPress={() => onApply(template.id)}
+            accessibilityRole="button"
+            accessibilityLabel={`Apply ${template.label} template`}
+            android_ripple={{ color: "#DBEAFE", borderless: false }}
+          >
+            <Text style={styles.templateButtonTitle}>{template.label}</Text>
+            <Text style={styles.templateButtonDetail}>{template.detail}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function BillWeekCalendar({ cells }: { cells: ReturnType<typeof buildWeekCalendar> }) {
+  return (
+    <View style={styles.calendarCard}>
+      <Text style={styles.sectionTitle}>Bill calendar</Text>
+      <Text style={styles.emptyText}>Dots show unpaid bills on each day this week.</Text>
+      <View style={styles.calendarRow}>
+        {cells.map((cell) => (
+          <View key={cell.shortDay} style={[styles.calendarCell, cell.isToday && styles.calendarCellToday]}>
+            <Text style={[styles.calendarDay, cell.isToday && styles.calendarDayToday]}>{cell.shortDay}</Text>
+            <Text style={[styles.calendarDate, cell.isToday && styles.calendarDayToday]}>{cell.dateLabel}</Text>
+            <View style={styles.calendarDots}>
+              {cell.bills.length === 0 ? <View style={styles.calendarDotEmpty} /> : null}
+              {cell.bills.slice(0, 3).map((bill) => (
+                <View key={bill.id} style={[styles.calendarDot, bill.paid && styles.calendarDotPaid]} />
+              ))}
+            </View>
+            {cell.bills.length > 0 ? <Text style={styles.calendarBillCount}>{cell.bills.length}</Text> : null}
+          </View>
+        ))}
+      </View>
     </View>
   );
 }
@@ -1586,22 +2002,38 @@ function HomeScreen({
   totals,
   insights,
   bills,
+  upcomingBills,
+  weekCalendar,
   topCategory,
   categoryUsage,
   onQuickAdd,
   onTogglePaid,
+  onPartialPay,
+  weekComparison,
+  showWeeklyReview,
+  paidBillCount,
+  billCount,
+  savingsStreak,
   weekStart
 }: {
-  totals: { income: number; bills: number; expenses: number; savings: number; remaining: number; dailyAllowance: number; usedPercent: number };
+  totals: { income: number; bills: number; expenses: number; savings: number; monthlyReserve: number; remaining: number; dailyAllowance: number; usedPercent: number };
   insights: string[];
   bills: BudgetItem[];
+  upcomingBills: { bill: BudgetItem; due: Date }[];
+  weekCalendar: ReturnType<typeof buildWeekCalendar>;
+  weekComparison: ReturnType<typeof compareWeeks> | null;
+  showWeeklyReview: boolean;
+  paidBillCount: number;
+  billCount: number;
+  savingsStreak: number;
   topCategory?: { name: string; spent: number };
   categoryUsage: { name: string; spent: number; limit: number; percent: number; over: boolean }[];
   onQuickAdd: (kind: ItemKind) => void;
   onTogglePaid: (id: string) => void;
+  onPartialPay: (item: BudgetItem) => void;
   weekStart: string;
 }) {
-  const dueBills = bills.filter((bill) => !bill.paid).slice(0, 3);
+  const dueBills = bills.filter((bill) => !isBillFullyPaid(bill)).slice(0, 3);
   const status =
     totals.income <= 0
       ? { label: "Setup needed", tone: "neutral", detail: "Add income to unlock weekly guidance." }
@@ -1612,6 +2044,9 @@ function HomeScreen({
           : { label: "On track", tone: "good", detail: "You have breathing room for planned spending." };
   return (
     <>
+      {showWeeklyReview ? (
+        <WeeklyReviewCard totals={totals} weekComparison={weekComparison} paidBillCount={paidBillCount} billCount={billCount} />
+      ) : null}
       <View style={styles.balancePanel}>
         <View style={styles.panelTopRow}>
           <Text style={styles.panelLabel}>Money remaining</Text>
@@ -1621,9 +2056,22 @@ function HomeScreen({
         </View>
         <Text style={[styles.remaining, totals.remaining < 0 && styles.dangerText]}>{money.format(totals.remaining)}</Text>
         <Text style={styles.panelSubtext}>{status.detail}</Text>
-        <View style={styles.progressTrack}>
-          <View style={[styles.progressFill, { width: `${totals.usedPercent}%` }]} />
-        </View>
+        {savingsStreak >= 2 ? (
+          <View style={styles.streakBadge}>
+            <MaterialCommunityIcons name="fire" size={16} color="#EA580C" />
+            <Text style={styles.streakBadgeText}>{savingsStreak} week streak on track</Text>
+          </View>
+        ) : null}
+        <AnimatedProgressBar percent={totals.usedPercent} danger={totals.remaining < 0} />
+        {totals.monthlyReserve > 0 ? (
+          <View style={styles.reserveCard}>
+            <MaterialCommunityIcons name="shield-check-outline" size={18} color="#0369A1" />
+            <View style={styles.pulseTextBlock}>
+              <Text style={styles.reserveLabel}>Reserved for monthly bills</Text>
+              <Text style={styles.reserveValue}>{money.format(totals.monthlyReserve)} set aside this week</Text>
+            </View>
+          </View>
+        ) : null}
         <View style={styles.budgetPulse}>
           <View style={styles.pulseIcon}>
             <MaterialCommunityIcons name="calendar-today" size={20} color="#0F766E" />
@@ -1659,22 +2107,137 @@ function HomeScreen({
         )}
       </View>
 
+      <BillWeekCalendar cells={weekCalendar} />
+
       <View style={styles.quickGrid}>
         <ButtonText label="Expense" onPress={() => onQuickAdd("expense")} />
         <ButtonText label="Bill" onPress={() => onQuickAdd("bill")} secondary />
         <ButtonText label="Income" onPress={() => onQuickAdd("income")} secondary />
       </View>
 
+      {upcomingBills.length > 0 ? (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Coming in 7 days</Text>
+          <Text style={styles.emptyText}>Bills due soon that are not on this week's due list yet.</Text>
+          {upcomingBills.slice(0, 4).map(({ bill, due }) => (
+            <View key={`${billTemplateKey(bill)}-${due.toISOString()}`} style={styles.upcomingRow}>
+              <View style={styles.upcomingCopy}>
+                <Text style={styles.itemTitle}>{bill.title}</Text>
+                <Text style={styles.itemMeta}>{billScheduleLabel(bill)} - {formatUpcomingDue(due)}</Text>
+              </View>
+              <Text style={styles.itemAmount}>{money.format(bill.amount)}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Bills due</Text>
+        <Text style={styles.sectionTitle}>Due this week</Text>
         {dueBills.length === 0 ? (
-          <EmptyAction text="No unpaid bills for this week." action="Add bill" onPress={() => onQuickAdd("bill")} />
+          <EmptyAction text="No weekly or monthly bills due this week." action="Add bill" onPress={() => onQuickAdd("bill")} />
         ) : null}
         {dueBills.map((bill) => (
-          <ItemRow key={bill.id} item={bill} kind="bill" weekStart={weekStart} onTogglePaid={onTogglePaid} />
+          <ItemRow key={bill.id} item={bill} kind="bill" weekStart={weekStart} onTogglePaid={onTogglePaid} onPartialPay={onPartialPay} />
         ))}
       </View>
     </>
+  );
+}
+
+function WeekCompareCard({ rows }: { rows: ReturnType<typeof compareWeeks> }) {
+  return (
+    <View style={styles.visualCard}>
+      <Text style={styles.sectionTitle}>Vs last week</Text>
+      <Text style={styles.emptyText}>Positive remaining delta means you finished with more than last week.</Text>
+      {rows.map((row) => (
+        <View key={row.label} style={styles.compareRow}>
+          <View style={styles.upcomingCopy}>
+            <Text style={styles.itemTitle}>{row.label}</Text>
+            <Text style={styles.itemMeta}>Now {money.format(row.current)} · was {money.format(row.previous)}</Text>
+          </View>
+          <Text style={[styles.compareDelta, row.delta > 0 && styles.compareDeltaUp, row.delta < 0 && styles.compareDeltaDown]}>
+            {row.delta >= 0 ? "+" : ""}
+            {money.format(row.delta)}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function PartialPayModal({
+  bill,
+  amount,
+  onAmount,
+  onClose,
+  onSave
+}: {
+  bill: BudgetItem | null;
+  amount: string;
+  onAmount: (value: string) => void;
+  onClose: () => void;
+  onSave: () => void;
+}) {
+  if (!bill) {
+    return null;
+  }
+  const remaining = billAmountRemaining(bill);
+  return (
+    <Modal visible={Boolean(bill)} transparent animationType="fade" onRequestClose={onClose}>
+      <View style={styles.modalBackdrop}>
+        <View style={styles.modalCard}>
+          <Text style={styles.sectionTitle}>Partial payment</Text>
+          <Text style={styles.emptyText}>
+            {bill.title} · {money.format(remaining)} still due of {money.format(bill.amount)}
+          </Text>
+          <TextInput
+            value={amount}
+            onChangeText={onAmount}
+            placeholder="Amount paid now"
+            placeholderTextColor="#94A3B8"
+            keyboardType="numeric"
+            inputMode="decimal"
+            underlineColorAndroid="transparent"
+            style={styles.input}
+          />
+          <QuickAmountChips onSelect={(value) => onAmount(String(Math.min(remaining, value)))} />
+          <ButtonText label="Record payment" onPress={onSave} />
+          <ButtonText label="Cancel" onPress={onClose} secondary />
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function WeeklyReviewCard({
+  totals,
+  weekComparison,
+  paidBillCount,
+  billCount
+}: {
+  totals: { income: number; expenses: number; remaining: number; savings: number };
+  weekComparison: ReturnType<typeof compareWeeks> | null;
+  paidBillCount: number;
+  billCount: number;
+}) {
+  const remainingDelta = weekComparison?.find((row) => row.label === "Remaining")?.delta;
+  return (
+    <View style={styles.reviewCard}>
+      <View style={styles.recommendHeader}>
+        <MaterialCommunityIcons name="clipboard-check-outline" size={20} color="#0F766E" />
+        <Text style={styles.recommendTitle}>Weekly review</Text>
+      </View>
+      <Text style={styles.emptyText}>Week is ending. Here is your snapshot before the next week starts.</Text>
+      <View style={styles.metricsRowLight}>
+        <StatBox label="Income" value={money.format(totals.income)} />
+        <StatBox label="Spent" value={money.format(totals.expenses)} />
+        <StatBox label="Left" value={money.format(totals.remaining)} />
+      </View>
+      <Text style={styles.recommendText}>
+        Bills covered: {paidBillCount}/{billCount || 0}. Savings goal: {money.format(totals.savings)}.
+        {remainingDelta !== undefined ? ` Remaining vs last week: ${remainingDelta >= 0 ? "+" : ""}${money.format(remainingDelta)}.` : ""}
+      </Text>
+    </View>
   );
 }
 
@@ -1803,61 +2366,92 @@ function AddScreen({
 }
 
 function BillsScreen({
-  bills,
+  weekBills,
+  monthBills,
+  weekCalendar,
   weekStart,
   onAdd,
   onEdit,
   onRemove,
-  onTogglePaid
+  onTogglePaid,
+  onPartialPay,
+  onApplyTemplate
 }: {
-  bills: BudgetItem[];
+  weekBills: BudgetItem[];
+  monthBills: BudgetItem[];
+  weekCalendar: ReturnType<typeof buildWeekCalendar>;
   weekStart: string;
   onAdd: () => void;
   onEdit: (kind: ItemKind, item: BudgetItem) => void;
   onRemove: (kind: ItemKind, id: string) => void;
   onTogglePaid: (id: string) => void;
+  onPartialPay: (item: BudgetItem) => void;
+  onApplyTemplate: (templateId: BudgetTemplateId) => void;
 }) {
   return (
-    <View style={styles.section}>
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>Bills</Text>
-        <Pressable onPress={onAdd} accessibilityRole="button" accessibilityLabel="Add bill" hitSlop={8}>
-          <Text style={styles.linkText}>Add bill</Text>
-        </Pressable>
+    <>
+      <BillWeekCalendar cells={weekCalendar} />
+      <TemplatePicker onApply={onApplyTemplate} compact />
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>This week</Text>
+          <Pressable onPress={onAdd} accessibilityRole="button" accessibilityLabel="Add bill" hitSlop={8}>
+            <Text style={styles.linkText}>Add bill</Text>
+          </Pressable>
+        </View>
+        <Text style={styles.emptyText}>Weekly load and any monthly bill due in this week.</Text>
+        {weekBills.length === 0 ? <EmptyAction text="No bills due this week yet." action="Add bill" onPress={onAdd} /> : null}
+        {weekBills.map((item) => (
+          <ItemRow key={item.id} item={item} kind="bill" weekStart={weekStart} onEdit={() => onEdit("bill", item)} onRemove={() => onRemove("bill", item.id)} onTogglePaid={onTogglePaid} onPartialPay={onPartialPay} />
+        ))}
       </View>
-      {bills.length === 0 ? <EmptyAction text="Add rent, utilities, loans, or subscriptions." action="Add bill" onPress={onAdd} /> : null}
-      {bills.map((item) => (
-        <ItemRow key={item.id} item={item} kind="bill" weekStart={weekStart} onEdit={() => onEdit("bill", item)} onRemove={() => onRemove("bill", item.id)} onTogglePaid={onTogglePaid} />
-      ))}
-    </View>
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>This month</Text>
+        <Text style={styles.emptyText}>Rent, utilities, internet, and other monthly bills.</Text>
+        {monthBills.length === 0 ? <EmptyAction text="Add monthly bills like rent or Meralco." action="Add bill" onPress={onAdd} /> : null}
+        {monthBills.map((item) => (
+          <ItemRow key={`month-${item.id}`} item={item} kind="bill" weekStart={weekStart} onEdit={() => onEdit("bill", item)} onRemove={() => onRemove("bill", item.id)} onTogglePaid={onTogglePaid} onPartialPay={onPartialPay} />
+        ))}
+      </View>
+    </>
   );
 }
 
 function MonthScreen({
+  viewMonth,
   weeklyTotals,
   monthlyTotals,
   bills,
   categoryUsage,
   weeksCount,
   loading,
-  onQuickAdd
+  onQuickAdd,
+  onPrevMonth,
+  onNextMonth
 }: {
-  weeklyTotals: { income: number; bills: number; expenses: number; savings: number; remaining: number; dailyAllowance: number };
+  viewMonth: string;
+  weeklyTotals: { income: number; bills: number; expenses: number; savings: number; monthlyReserve: number; remaining: number; dailyAllowance: number };
   monthlyTotals: { income: number; bills: number; expenses: number; savings: number; remaining: number };
   bills: BudgetItem[];
   categoryUsage: { name: string; spent: number; limit: number; percent: number; over: boolean }[];
   weeksCount: number;
   loading: boolean;
   onQuickAdd: (kind: ItemKind) => void;
+  onPrevMonth: () => void;
+  onNextMonth: () => void;
 }) {
-  const unpaidBills = bills.filter((item) => !item.paid);
+  const unpaidBills = bills.filter((item) => !isBillFullyPaid(item));
   const forecast = monthlyTotals.remaining > 0 ? monthlyTotals.remaining : weeklyTotals.dailyAllowance * 7;
   return (
     <>
       <View style={styles.section}>
         <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Monthly view</Text>
+          <Text style={styles.sectionTitle}>{formatMonthLabel(viewMonth)}</Text>
           <Text style={styles.badgeText}>{loading ? "Loading" : `${Math.max(1, weeksCount)} week${weeksCount === 1 ? "" : "s"}`}</Text>
+        </View>
+        <View style={styles.weekNav}>
+          <ButtonText label="Prev month" onPress={onPrevMonth} secondary />
+          <ButtonText label="Next month" onPress={onNextMonth} secondary />
         </View>
         <Text style={styles.emptyText}>{weeksCount > 1 ? "Real totals from saved weeks in this month." : "Current week shown until more saved weeks exist this month."}</Text>
         <View style={styles.metricsRowLight}>
@@ -1911,16 +2505,33 @@ function InsightsScreen({
   categoryUsage,
   dailyTotals,
   totals,
+  weekComparison,
+  savingsStreak,
   onLimitChange
 }: {
   categoryUsage: { name: string; spent: number; limit: number; percent: number; over: boolean }[];
   dailyTotals: { day: string; total: number }[];
   totals: { income: number; bills: number; expenses: number; savings: number; remaining: number };
+  weekComparison: ReturnType<typeof compareWeeks> | null;
+  savingsStreak: number;
   onLimitChange: (name: string, value: string) => void;
 }) {
   const maxDay = Math.max(1, ...dailyTotals.map((item) => item.total));
   return (
     <>
+      {savingsStreak >= 1 ? (
+        <View style={styles.streakCard}>
+          <MaterialCommunityIcons name="trophy-outline" size={20} color="#B45309" />
+          <Text style={styles.streakCardText}>
+            {savingsStreak >= 2 ? `${savingsStreak} weeks on track` : "First strong week logged. Keep going."}
+          </Text>
+        </View>
+      ) : null}
+      {weekComparison ? <WeekCompareCard rows={weekComparison} /> : (
+        <View style={styles.section}>
+          <Text style={styles.emptyText}>Save last week's budget to compare income, spending, and remaining.</Text>
+        </View>
+      )}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>This week</Text>
         <View style={styles.metricsRowLight}>
@@ -1974,6 +2585,11 @@ function SettingsScreen({
   onExport,
   onSyncPending,
   onEnableReminders,
+  onApplyTemplate,
+  onPinEnabledChange,
+  onToggleBalanceGlance,
+  glanceEnabled,
+  glanceBusy,
   profileSaving,
   passwordSaving,
   pendingSyncCount,
@@ -1989,6 +2605,11 @@ function SettingsScreen({
   onExport: () => void;
   onSyncPending: () => void;
   onEnableReminders: () => void;
+  onApplyTemplate: (templateId: BudgetTemplateId) => void;
+  onPinEnabledChange: (enabled: boolean) => void;
+  onToggleBalanceGlance: () => void;
+  glanceEnabled: boolean;
+  glanceBusy: boolean;
   profileSaving: boolean;
   passwordSaving: boolean;
   pendingSyncCount: number;
@@ -2066,6 +2687,20 @@ function SettingsScreen({
         <Text style={styles.emptyText}>Schedule Android notifications for unpaid bills due tomorrow and due today.</Text>
         <ButtonText label={remindersBusy ? "Scheduling..." : "Enable reminders"} onPress={onEnableReminders} disabled={remindersBusy} secondary />
       </View>
+      <TemplatePicker onApply={onApplyTemplate} compact />
+      <PinSecuritySection onPinEnabledChange={onPinEnabledChange} />
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Balance glance (Android)</Text>
+        <Text style={styles.emptyText}>
+          Shows money left this week in your notification shade. This is the quick alternative to a home-screen widget in Expo.
+        </Text>
+        <ButtonText
+          label={glanceBusy ? "Updating..." : glanceEnabled ? "Turn off balance glance" : "Show balance in notifications"}
+          onPress={onToggleBalanceGlance}
+          disabled={glanceBusy}
+          secondary
+        />
+      </View>
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Savings and notes</Text>
         <MoneyField label="Save first" value={String(budget.savings_goal || "")} onChangeText={(value) => onUpdate({ savings_goal: toAmount(value) })} />
@@ -2097,11 +2732,15 @@ function EntryModal({
   amount,
   category,
   day,
+  billFrequency: billFrequencyValue,
+  dueDayOfMonth,
   recurring,
   onTitle,
   onAmount,
   onCategory,
   onDay,
+  onBillFrequency,
+  onDueDayOfMonth,
   onRecurring,
   onKind,
   onClose,
@@ -2114,11 +2753,15 @@ function EntryModal({
   amount: string;
   category: string;
   day: string;
+  billFrequency: BillFrequency;
+  dueDayOfMonth: string;
   recurring: boolean;
   onTitle: (value: string) => void;
   onAmount: (value: string) => void;
   onCategory: (value: string) => void;
   onDay: (value: string) => void;
+  onBillFrequency: (value: BillFrequency) => void;
+  onDueDayOfMonth: (value: string) => void;
   onRecurring: (value: boolean) => void;
   onKind: (kind: ItemKind) => void;
   onClose: () => void;
@@ -2182,13 +2825,26 @@ function EntryModal({
           />
           <QuickAmountChips onSelect={(value) => onAmount(String(value))} />
           <OptionRow values={categoryOptions(kind)} selected={category} onSelect={onCategory} />
-          {kind !== "income" ? <OptionRow values={days} selected={day} onSelect={onDay} compact /> : null}
-          {kind !== "income" ? (
-            <Pressable style={styles.toggleRow} onPress={() => onRecurring(!recurring)} accessibilityRole="checkbox" accessibilityState={{ checked: recurring }} android_ripple={{ color: "#DBEAFE", borderless: false }}>
-              <View style={[styles.checkbox, recurring && styles.checkboxActive]} />
-              <Text style={styles.toggleText}>Repeat this {kind} in new weeks</Text>
-            </Pressable>
+          {kind === "bill" ? (
+            <View style={styles.segment}>
+              <SegmentButton active={billFrequencyValue === "weekly"} label="Every week" onPress={() => onBillFrequency("weekly")} />
+              <SegmentButton active={billFrequencyValue === "monthly"} label="Every month" onPress={() => onBillFrequency("monthly")} />
+            </View>
           ) : null}
+          {kind === "bill" && billFrequencyValue === "weekly" ? <OptionRow values={[...days]} selected={day} onSelect={onDay} compact /> : null}
+          {kind === "bill" && billFrequencyValue === "monthly" ? (
+            <>
+              <Text style={styles.fieldLabel}>Due day of month</Text>
+              <OptionRow values={monthDays} selected={dueDayOfMonth} onSelect={onDueDayOfMonth} compact />
+            </>
+          ) : null}
+          {kind === "expense" ? <OptionRow values={[...days]} selected={day} onSelect={onDay} compact /> : null}
+          <Pressable style={styles.toggleRow} onPress={() => onRecurring(!recurring)} accessibilityRole="checkbox" accessibilityState={{ checked: recurring }} android_ripple={{ color: "#DBEAFE", borderless: false }}>
+            <View style={[styles.checkbox, recurring && styles.checkboxActive]} />
+            <Text style={styles.toggleText}>
+              {kind === "income" ? "Repeat income in new weeks" : kind === "bill" ? "Repeat this bill automatically" : "Repeat this expense in new weeks"}
+            </Text>
+          </Pressable>
           {error ? <Text style={styles.errorText}>{error}</Text> : null}
           <ButtonText label={editing ? "Save changes" : `Add ${kind}`} onPress={handleSave} />
           <Text style={styles.helperText}>All fields are required. Double-check before saving.</Text>
@@ -2351,9 +3007,204 @@ function CategoryLimitRow({
         </View>
         <TextInput defaultValue={item.limit ? String(item.limit) : ""} onEndEditing={(event) => onChangeText(event.nativeEvent.text)} placeholder="Limit" placeholderTextColor="#94A3B8" keyboardType="numeric" inputMode="decimal" returnKeyType="done" underlineColorAndroid="transparent" style={styles.limitInput} />
       </View>
-      <View style={styles.lightTrack}>
-        <View style={[styles.lightFill, item.over && styles.limitFillOver, { width: `${item.percent}%` }]} />
-      </View>
+      <AnimatedProgressBar
+        percent={item.percent}
+        trackStyle={styles.lightTrack}
+        fillStyle={[styles.lightFill, item.over && styles.limitFillOver]}
+        danger={item.over}
+      />
+    </View>
+  );
+}
+
+function LockScreen({ onUnlock }: { onUnlock: () => void }) {
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState("");
+  const [biometricReady, setBiometricReady] = useState(false);
+
+  useEffect(() => {
+    canUseBiometric()
+      .then(setBiometricReady)
+      .catch(() => setBiometricReady(false));
+    isBiometricEnabled()
+      .then(async (enabled) => {
+        if (enabled && (await canUseBiometric())) {
+          const ok = await authenticateBiometric();
+          if (ok) {
+            onUnlock();
+          }
+        }
+      })
+      .catch(() => null);
+  }, [onUnlock]);
+
+  async function submit() {
+    const ok = await verifyPin(pin);
+    if (!ok) {
+      setError("Wrong PIN. Try again.");
+      setPin("");
+      void hapticWarning();
+      return;
+    }
+    void hapticSuccess();
+    onUnlock();
+  }
+
+  async function unlockWithBiometric() {
+    const ok = await authenticateBiometric();
+    if (ok) {
+      void hapticSuccess();
+      onUnlock();
+      return;
+    }
+    setError("Biometric unlock failed. Enter your PIN.");
+  }
+
+  return (
+    <ImageBackground source={coverImage} resizeMode="cover" style={styles.authBackground} imageStyle={styles.backgroundImage}>
+      <View style={styles.authBackgroundWash} />
+      <SafeAreaView style={styles.authSafeArea}>
+        <View style={styles.authContent}>
+          <Image source={logoImage} style={styles.authLogo} resizeMode="contain" />
+          <Text style={styles.authScreenTitle}>Unlock SmartKwarta</Text>
+          <Text style={styles.emptyText}>Enter your PIN to open your budget.</Text>
+          <TextInput
+            value={pin}
+            onChangeText={(value) => {
+              setError("");
+              setPin(value.replace(/\D/g, "").slice(0, 6));
+            }}
+            placeholder="PIN"
+            placeholderTextColor="#94A3B8"
+            keyboardType="number-pad"
+            secureTextEntry
+            maxLength={6}
+            underlineColorAndroid="transparent"
+            style={styles.input}
+          />
+          {error ? <Text style={styles.errorText}>{error}</Text> : null}
+          <ButtonText label="Unlock" onPress={submit} />
+          {biometricReady ? <ButtonText label="Use fingerprint" onPress={unlockWithBiometric} secondary /> : null}
+        </View>
+      </SafeAreaView>
+    </ImageBackground>
+  );
+}
+
+function PinSecuritySection({ onPinEnabledChange }: { onPinEnabledChange: (enabled: boolean) => void }) {
+  const [pin, setPin] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [enabled, setEnabled] = useState(false);
+  const [biometric, setBiometric] = useState(false);
+  const [canBio, setCanBio] = useState(false);
+
+  useEffect(() => {
+    hasPin().then(setEnabled).catch(() => setEnabled(false));
+    isBiometricEnabled().then((value) => setBiometric(value)).catch(() => setBiometric(false));
+    canUseBiometric().then(setCanBio).catch(() => setCanBio(false));
+  }, []);
+
+  async function save() {
+    if (pin.length < 4 || pin.length > 6) {
+      Alert.alert("PIN length", "Use 4 to 6 digits.");
+      return;
+    }
+    if (pin !== confirm) {
+      Alert.alert("PIN mismatch", "PIN and confirm PIN must match.");
+      return;
+    }
+    try {
+      await savePin(pin);
+      setEnabled(true);
+      onPinEnabledChange(true);
+      setPin("");
+      setConfirm("");
+      Alert.alert("PIN saved", "SmartKwarta will lock when you leave the app.");
+    } catch (err) {
+      Alert.alert("Could not save PIN", err instanceof Error ? err.message : "Try again.");
+    }
+  }
+
+  async function clear() {
+    await removePin();
+    setEnabled(false);
+    setBiometric(false);
+    onPinEnabledChange(false);
+    Alert.alert("PIN removed", "The app will no longer lock on open.");
+  }
+
+  async function toggleBiometric() {
+    if (!enabled) {
+      Alert.alert("Set a PIN first", "Create a PIN before enabling fingerprint unlock.");
+      return;
+    }
+    const next = !biometric;
+    await setBiometricEnabled(next);
+    setBiometric(next);
+  }
+
+  return (
+    <View style={styles.section}>
+      <Text style={styles.sectionTitle}>App lock</Text>
+      <Text style={styles.emptyText}>Optional PIN for shared phones. Locks when the app goes to the background.</Text>
+      {enabled ? <Text style={styles.recommendText}>PIN is on.</Text> : null}
+      <TextInput
+        value={pin}
+        onChangeText={(value) => setPin(value.replace(/\D/g, "").slice(0, 6))}
+        placeholder="New PIN (4-6 digits)"
+        placeholderTextColor="#94A3B8"
+        keyboardType="number-pad"
+        secureTextEntry
+        underlineColorAndroid="transparent"
+        style={styles.input}
+      />
+      <TextInput
+        value={confirm}
+        onChangeText={(value) => setConfirm(value.replace(/\D/g, "").slice(0, 6))}
+        placeholder="Confirm PIN"
+        placeholderTextColor="#94A3B8"
+        keyboardType="number-pad"
+        secureTextEntry
+        underlineColorAndroid="transparent"
+        style={styles.input}
+      />
+      <ButtonText label={enabled ? "Update PIN" : "Set PIN"} onPress={save} />
+      {enabled ? <ButtonText label="Remove PIN" onPress={clear} secondary /> : null}
+      {canBio ? (
+        <Pressable style={styles.toggleRow} onPress={toggleBiometric} accessibilityRole="checkbox" accessibilityState={{ checked: biometric }}>
+          <View style={[styles.checkbox, biometric && styles.checkboxActive]} />
+          <Text style={styles.toggleText}>Unlock with fingerprint after PIN is set</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function CelebrationOverlay({
+  celebration,
+  anim
+}: {
+  celebration: { title: string; subtitle: string } | null;
+  anim: Animated.Value;
+}) {
+  if (!celebration) {
+    return null;
+  }
+  return (
+    <View style={styles.celebrationWrap} pointerEvents="none">
+      <Animated.View
+        style={[
+          styles.celebrationCard,
+          {
+            opacity: anim,
+            transform: [{ scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) }]
+          }
+        ]}
+      >
+        <MaterialCommunityIcons name="party-popper" size={28} color="#0F766E" />
+        <Text style={styles.celebrationTitle}>{celebration.title}</Text>
+        <Text style={styles.celebrationSubtitle}>{celebration.subtitle}</Text>
+      </Animated.View>
     </View>
   );
 }
@@ -2364,6 +3215,7 @@ function ItemRow({
   onEdit,
   onRemove,
   onTogglePaid,
+  onPartialPay,
   weekStart
 }: {
   item: BudgetItem;
@@ -2371,27 +3223,38 @@ function ItemRow({
   onEdit?: () => void;
   onRemove?: () => void;
   onTogglePaid?: (id: string) => void;
+  onPartialPay?: (item: BudgetItem) => void;
   weekStart?: string;
 }) {
   const dueStatus = kind === "bill" && weekStart ? billDueStatus(item, weekStart) : null;
+  const fullyPaid = kind === "bill" ? isBillFullyPaid(item) : false;
+  const paymentLabel = kind === "bill" ? billPaymentLabel(item) : "";
+  const remaining = kind === "bill" ? billAmountRemaining(item) : 0;
   return (
     <View style={styles.itemRow}>
       <Pressable style={styles.itemMain} onPress={onEdit} disabled={!onEdit} accessibilityRole="button" accessibilityLabel={onEdit ? `Edit ${item.title}` : item.title} accessibilityState={{ disabled: !onEdit }} android_ripple={{ color: '#DBEAFE', borderless: false }}>
-        <Text style={[styles.itemTitle, item.paid && styles.paidText]}>{item.title}</Text>
+        <Text style={[styles.itemTitle, fullyPaid && styles.paidText]}>{item.title}</Text>
         <Text style={styles.itemMeta}>
-          {item.category}
-          {item.dueDay ? ` - due ${item.dueDay}` : ""}
-          {item.spentDay ? ` - ${item.spentDay}` : ""}
+          {kind === "bill" ? billScheduleLabel(item) : item.category}
+          {kind !== "bill" && item.spentDay ? ` - ${item.spentDay}` : ""}
           {item.recurring ? " - repeats" : ""}
         </Text>
         {dueStatus ? (
           <Text style={[styles.dueLabel, dueStatus.tone === "danger" && styles.dueLabelDanger, dueStatus.tone === "warning" && styles.dueLabelWarning]}>{dueStatus.label}</Text>
         ) : null}
       </Pressable>
-      <Text style={styles.itemAmount}>{money.format(item.amount)}</Text>
+      <View style={styles.itemAmountCol}>
+        <Text style={styles.itemAmount}>{money.format(item.amount)}</Text>
+        {kind === "bill" && remaining > 0 && billAmountPaid(item) > 0 ? <Text style={styles.itemMeta}>{money.format(remaining)} left</Text> : null}
+      </View>
       {kind === "bill" && onTogglePaid ? (
-        <Pressable style={[styles.smallButton, item.paid && styles.smallButtonDone]} onPress={() => onTogglePaid(item.id)} android_ripple={{ color: '#FEF3C7', borderless: false }} accessibilityRole="button" accessibilityLabel={item.paid ? 'Mark unpaid' : 'Mark paid'} hitSlop={4}>
-          <Text style={[styles.smallButtonText, item.paid && styles.smallButtonDoneText]}>{item.paid ? "Paid" : "Due"}</Text>
+        <Pressable style={[styles.smallButton, fullyPaid && styles.smallButtonDone]} onPress={() => onTogglePaid(item.id)} android_ripple={{ color: '#FEF3C7', borderless: false }} accessibilityRole="button" accessibilityLabel={fullyPaid ? 'Mark unpaid' : 'Mark paid'} hitSlop={4}>
+          <Text style={[styles.smallButtonText, fullyPaid && styles.smallButtonDoneText]}>{paymentLabel}</Text>
+        </Pressable>
+      ) : null}
+      {kind === "bill" && onPartialPay && remaining > 0 ? (
+        <Pressable style={styles.partialButton} onPress={() => onPartialPay(item)} android_ripple={{ color: '#DBEAFE', borderless: false }} accessibilityRole="button" accessibilityLabel={`Record partial payment for ${item.title}`} hitSlop={4}>
+          <Text style={styles.partialButtonText}>Part</Text>
         </Pressable>
       ) : null}
       {onRemove ? (
@@ -2735,6 +3598,47 @@ const styles = StyleSheet.create({
   pulseTextBlock: { flex: 1, minWidth: 0 },
   pulseLabel: { color: "#475569", fontSize: 12, fontWeight: "800" },
   pulseValue: { color: "#0F172A", fontSize: 15, fontWeight: "900", marginTop: 2 },
+  reserveCard: { alignItems: "center", backgroundColor: "#EFF6FF", borderColor: "#BFDBFE", borderRadius: 8, borderWidth: 1, flexDirection: "row", gap: 10, marginTop: 10, padding: 12 },
+  reserveLabel: { color: "#0369A1", fontSize: 12, fontWeight: "800" },
+  reserveValue: { color: "#0F172A", fontSize: 15, fontWeight: "900", marginTop: 2 },
+  weekBanner: { alignItems: "center", backgroundColor: "#FEF3C7", borderColor: "#FCD34D", borderRadius: 8, borderWidth: 1, flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "space-between", padding: 12 },
+  weekBannerText: { color: "#92400E", flex: 1, fontSize: 13, fontWeight: "700", minWidth: 200 },
+  templateCard: { backgroundColor: "#FFFFFF", borderColor: "#BAE6FD", borderRadius: 8, borderWidth: 1, gap: 10, padding: 14 },
+  templateCardCompact: { marginBottom: 0 },
+  templateGrid: { gap: 8 },
+  templateButton: { backgroundColor: "#F8FAFC", borderColor: "#E2E8F0", borderRadius: 8, borderWidth: 1, gap: 4, padding: 12 },
+  templateButtonTitle: { color: "#0F172A", fontSize: 15, fontWeight: "900" },
+  templateButtonDetail: { color: "#64748B", fontSize: 12, fontWeight: "600", lineHeight: 16 },
+  calendarCard: { backgroundColor: "#FFFFFF", borderColor: "#BAE6FD", borderRadius: 8, borderWidth: 1, gap: 8, padding: 14 },
+  calendarRow: { flexDirection: "row", gap: 4, justifyContent: "space-between" },
+  calendarCell: { alignItems: "center", backgroundColor: "#F8FAFC", borderColor: "#E2E8F0", borderRadius: 8, borderWidth: 1, flex: 1, gap: 2, minWidth: 40, paddingVertical: 8 },
+  calendarCellToday: { backgroundColor: "#ECFEFF", borderColor: "#14B8A6" },
+  calendarDay: { color: "#64748B", fontSize: 10, fontWeight: "800" },
+  calendarDayToday: { color: "#0F766E" },
+  calendarDate: { color: "#0F172A", fontSize: 14, fontWeight: "900" },
+  calendarDots: { alignItems: "center", flexDirection: "row", gap: 3, minHeight: 8, marginTop: 2 },
+  calendarDot: { backgroundColor: "#0EA5E9", borderRadius: 4, height: 6, width: 6 },
+  calendarDotPaid: { backgroundColor: "#94A3B8" },
+  calendarDotEmpty: { backgroundColor: "transparent", height: 6, width: 6 },
+  calendarBillCount: { color: "#0369A1", fontSize: 9, fontWeight: "800" },
+  upcomingRow: { alignItems: "center", backgroundColor: "#FFFFFF", borderColor: "#E2E8F0", borderRadius: 8, borderWidth: 1, flexDirection: "row", gap: 10, marginTop: 8, padding: 12 },
+  upcomingCopy: { flex: 1, gap: 2 },
+  reviewCard: { backgroundColor: "#ECFDF5", borderColor: "#6EE7B7", borderRadius: 8, borderWidth: 1, gap: 10, padding: 14 },
+  compareRow: { alignItems: "center", borderBottomColor: "#E2E8F0", borderBottomWidth: 1, flexDirection: "row", gap: 10, paddingVertical: 10 },
+  compareDelta: { color: "#64748B", fontSize: 14, fontWeight: "900" },
+  compareDeltaUp: { color: "#059669" },
+  compareDeltaDown: { color: "#E11D48" },
+  itemAmountCol: { alignItems: "flex-end", gap: 2 },
+  partialButton: { backgroundColor: "#EFF6FF", borderColor: "#BFDBFE", borderRadius: 8, borderWidth: 1, minWidth: 44, paddingHorizontal: 8, paddingVertical: 8 },
+  partialButtonText: { color: "#0369A1", fontSize: 12, fontWeight: "900", textAlign: "center" },
+  streakBadge: { alignItems: "center", alignSelf: "flex-start", backgroundColor: "#FFEDD5", borderRadius: 8, flexDirection: "row", gap: 6, marginTop: 8, paddingHorizontal: 10, paddingVertical: 6 },
+  streakBadgeText: { color: "#9A3412", fontSize: 12, fontWeight: "900" },
+  streakCard: { alignItems: "center", backgroundColor: "#FFFBEB", borderColor: "#FDE68A", borderRadius: 8, borderWidth: 1, flexDirection: "row", gap: 8, marginBottom: 8, padding: 12 },
+  streakCardText: { color: "#92400E", flex: 1, fontSize: 14, fontWeight: "800" },
+  celebrationWrap: { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center", zIndex: 50 },
+  celebrationCard: { alignItems: "center", backgroundColor: "rgba(255,255,255,0.96)", borderColor: "#6EE7B7", borderRadius: 12, borderWidth: 2, gap: 6, maxWidth: 320, padding: 20, shadowColor: "#000", shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.2, shadowRadius: 16, elevation: 8 },
+  celebrationTitle: { color: "#0F172A", fontSize: 20, fontWeight: "900", textAlign: "center" },
+  celebrationSubtitle: { color: "#475569", fontSize: 14, fontWeight: "700", textAlign: "center" },
   visualCard: { backgroundColor: "rgba(255,255,255,0.94)", borderColor: "#C4B5FD", borderRadius: 8, borderWidth: 1, gap: 12, padding: 14, shadowColor: "#7C3AED", shadowOffset: { width: 0, height: 5 }, shadowOpacity: 0.09, shadowRadius: 14, elevation: 2 },
   visualHeader: { alignItems: "center", flexDirection: "row", justifyContent: "space-between", gap: 12 },
   visualSubtitle: { color: "#64748B", fontSize: 13, fontWeight: "700", marginTop: 2 },

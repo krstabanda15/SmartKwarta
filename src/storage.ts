@@ -1,5 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { supabase } from "./supabase";
+import { billAmountPaid, isBillFullyPaid } from "./billPayments";
+import { normalizeBillItem } from "./billSchedule";
 import { WeeklyBudget } from "./types";
 
 const DEVICE_ID_KEY = "budget-planner-device-id";
@@ -163,7 +165,15 @@ function normalizeBudget(budget: WeeklyBudget, deviceUserId: string, userId?: st
     device_user_id: budget.device_user_id ?? deviceUserId,
     income_entries: budget.income_entries ?? [],
     category_limits: budget.category_limits ?? {},
-    bills: budget.bills ?? [],
+    bills: (budget.bills ?? []).map((item) => {
+      const normalized = normalizeBillItem(item);
+      const paidAmount = billAmountPaid(normalized);
+      return {
+        ...normalized,
+        paid: isBillFullyPaid(normalized),
+        paidAmount: paidAmount > 0 ? paidAmount : undefined
+      };
+    }),
     expenses: budget.expenses ?? [],
     notes: budget.notes ?? "",
     onboarded: budget.onboarded ?? false

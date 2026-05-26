@@ -1,5 +1,9 @@
 -- SmartKwarta Supabase schema
 -- Auth setup: enable Email provider in Supabase Auth. The app uses email/password only.
+--
+-- No migration needed for v1.1+ bill fields: bills, expenses, and income_entries are JSONB arrays.
+-- Each bill object may include: billFrequency ("weekly"|"monthly"), dueDay, dueDayOfMonth,
+-- paid, paidAmount (partial payments), recurring, title, amount, category.
 
 create extension if not exists pgcrypto;
 

@@ -1,11 +1,16 @@
+export type BillFrequency = "weekly" | "monthly";
+
 export type BudgetItem = {
   id: string;
   title: string;
   amount: number;
   category: string;
   dueDay?: string;
+  dueDayOfMonth?: number;
+  billFrequency?: BillFrequency;
   spentDay?: string;
   paid?: boolean;
+  paidAmount?: number;
   recurring?: boolean;
 };
 
